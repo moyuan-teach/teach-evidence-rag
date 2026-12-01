@@ -4,8 +4,6 @@
 >
 > 在线配套分屏源码工作台与逐行精读教程：[https://cs.playoffer.cn/projects/evidence-rag](https://cs.playoffer.cn/projects/evidence-rag)
 
-从零构建带权限前置过滤、混合检索、引用防幻觉核验与链路追踪的确定性 RAG 引擎。本项目零第三方运行时依赖（仅需 Python 3.9+ 与 `pytest`），完全开源供所有 AI 工程师克隆、调试与复现。
-
 ## 目录结构
 
 ```text
@@ -15,81 +13,82 @@ teach-evidence-rag/
 └── tests/        # 平台同款 pytest 验收测试套件
 ```
 
-## 快速开始
-
-```bash
-# 1. 克隆教学仓库
-git clone https://github.com/moyuan-teach/teach-evidence-rag.git
-cd teach-evidence-rag
-
-# 2. 先在 reference/ 下运行一次自动化验收，确认环境正常
-python3 reference/verify.py
-
-# 3. 切换到 starter/ 按章节完成 TODO 并运行本地验收
-cd starter
-python3 verify.py
-```
-
 ---
 
 # Evidence RAG · 项目全景与架构设计
 
-## 1. 业务目标与真实工程痛点
+## 1. 业务目标与真实生产痛点
 
-在企业知识库问答（客服政策、研发规范、内部运营手册）场景中，直接把文档塞进大模型或套一层简单向量检索 Demo，上线第一周通常就会撞上四类致命故障：
+在企业知识库问答（客服政策、研发 SOP、运营手册）场景中，把文档扔进向量库再套一层 LLM 对话框只需半天，但推上真实生产流量后第一周几乎必然撞上四类致命故障：
 
-1. **权限越界泄露（ACL Bypass）**：先做全局 Top-K 召回，再靠系统提示词嘱咐模型“不要回答机密文档”，结果一旦遇到外部投稿中的 Prompt 注入，内部预算底价就会被原样吐出。
-2. **分块断章取义与失源**：按固定字数硬切把“7 天内可退款”和“且进度未超过 20%”切进两个块，且丢失了文档版本号与原文偏移，出了错根本无法追责到哪份文档的哪一版。
-3. **高置信度幻觉与伪造引用**：用户问一个知识库里根本没有的问题（例如“火星火箭燃料配比”），单纯依靠组内最大值归一化的 BM25 会把仅碰巧命中一个单字的文档强行拉到 1.0 分，模型顺着胡编还贴上看似逼真的引用号。
-4. **文档删除后索引幽灵残留**：业务下线旧政策后，增量索引清理不彻底，导致旧条款反复幽灵复现；且线上无结构化 Trace 日志，排查“为什么拒答”只能靠猜。
+1. **权限越界泄露（ACL Bypass）**：先做全局 Top-K 召回，再靠系统提示词嘱咐模型“不要吐出机密”。结果要么机密文档占满 Top-K 后置过滤成空（召回塌陷），要么在外部投稿的间接 Prompt 注入下，把财务底价 `INTERNAL_SECRET_BUDGET_98001` 原文泄露。
+2. **分块断章与失源**：按固定字数硬切把“7 天内且学习进度未超 20%”与“可自助全额退款”拆成两块，且丢失 `doc_version` 与原文字符偏移，答错条款后无法追责。
+3. **低分硬答与虚假引用**：用户问知识库根本没有的问题（如“火星火箭燃料配比”），采用组内最大值归一化的 BM25 会把碰巧命中一个单字的文档拉满成 `1.0` 分，模型胡编还贴上伪造的 `[fake-doc#0]` 或无关真实标签。
+4. **删库幽灵残留与黑盒排障**：下线旧政策时原地修改列表却漏删索引，导致旧条款反复“诈尸”；接口只返回裸字符串，线上无法区分是 ACL 拦截、分块漏召回还是低分拒答。
 
-**Evidence RAG** 是 Stage 1（AI 基础与 RAG 检索基础）的旗舰结课项目。它刻意不依赖任何外部大模型 API 或重型向量数据库，仅用 Python 3.9+ 标准库就能在毫秒级确定性复现生产级 RAG 最关键的工程骨架——**先把证据链、权限边界、分块溯源、混合排序和引用核验做扎实，再谈接入 LLM 生成润色**。
+**Evidence RAG** 是 Stage 1（AI 基础与 RAG 检索基础）的旗舰结课项目。它坚持**零第三方运行时依赖**（纯 Python 3.9+ 标准库），毫秒级确定性复现企业级 RAG 的五道核心工程底座——**先把权限隔离、溯源分块、饱和排序、注入中和与反向核验筑成不可破的不变量，再平滑接入大模型润色**（已内置 `src/llm_adapter.py` 双模适配器，默认确定性 Mock 保障 CI，配环境变量即可切入 OpenAI 兼容实时模型）。
 
 ## 2. 系统总体架构
 
-整个系统采用“写时原子快照构建 + 读时权限前置管线 + 后置引用门禁”的三段式分层架构：
+系统采用**“写时 Copy-on-Write 原子快照 + 读时 ACL-First 管线 + 后置 Fail-Closed 引用核验”**三段式架构，所有跨模块对象均冻结（`frozen=True`）：
 
 ```mermaid
 flowchart LR
-    A[corpus.json 原始语料] --> B[EvidenceRAGAssistant.replace 校验与原子替换]
-    B --> C[DocumentChunker 段落/句界+滑动重叠分块]
-    C --> D[HybridRetriever 预计算 TF/IDF 索引快照]
-    Q[用户请求: user + question] --> E[Step 1: ACL 前置过滤]
-    D --> E
-    E --> F[Step 2: 饱和 BM25 + 词法覆盖 + 标题加权]
-    F --> G[Step 3: 单文档上限 & Jaccard 去重]
-    G --> H[CitationGrounder: 注入中和 + 置信度门禁]
-    H --> I[verify_citations: 伪造标签 & 词项支撑核验]
-    I --> J[AnswerResult + TraceRecord 可观测输出]
+    C["corpus.json (四类语料)"] --> R["replace() 全量校验与原子替换"]
+    R --> CH["DocumentChunker (段落/句界+滑动重叠)"]
+    CH --> IDX["HybridRetriever 索引快照 (TF/IDF)"]
+    Q["请求 (user + question)"] --> ACL["Step 1: ACL-First 白名单过滤"]
+    IDX --> ACL
+    ACL --> SC["Step 2: 饱和BM25 + 词法覆盖 + 标题加权"]
+    SC --> DD["Step 3: 单文档上限 + Jaccard去重"]
+    DD --> GR["CitationGrounder (注入中和 + 置信度拒答)"]
+    GR --> VR["verify_citations (去标签反向核验 -> Fail-Closed)"]
+    VR --> OUT["AnswerResult + TraceRecord"]
 ```
 
-五个核心代码模块职责边界清晰，彼此只通过 `src/models.py` 中冻结的不可变 dataclass 交互：
+五个核心模块职责清晰：
+- **`src/models.py` & `data/corpus.json`**：冻结的 `Document`、`Chunk`、`SearchHit`、`Citation`、`TraceRecord`、`AnswerResult` 六大契约，以及覆盖公开制度、专属退货、财务金丝雀与注入陷阱的 10 篇对抗语料。
+- **`src/chunker.py`**：段落边界切分 + 后半窗句界回吸滑动窗口（默认 `max_chars=160, overlap=32`），恒保 `doc.text[start:end] == chunk.text`。
+- **`src/retriever.py`**：强制 ACL 前置过滤，中英双发射分词（ASCII + 中文 Bigram/Unigram），绝对饱和 BM25 与单文档/Jaccard 去重。
+- **`src/citation.py`**：中和语料中的 Prompt 注入并告警，低于 `min_confidence=0.35` 强制拒答，剥离 `[doc_id#chunk]` 标签反向校验引用存在性与词项支撑。
+- **`src/assistant.py` & `verify.py`**：Copy-on-Write 原子替换、Fail-Closed 核验降级、`TraceRecord` 留痕与 Schema 2.0 验收报告。
 
-- **`src/models.py`**：定义 `Document`、`Chunk`、`SearchHit`、`Citation`、`TraceRecord` 与 `AnswerResult`，所有核心对象均设 `frozen=True`，避免链路中途被意外原地篡改。
-- **`src/chunker.py`**：实现 `DocumentChunker`，优先识别段落与中英文句末标点，在超长段落采用滑动窗口与可控重叠（默认 `max_chars=160, overlap=32`），保证任意时刻 `doc.text[chunk.start_offset:chunk.end_offset] == chunk.text`。
-- **`src/retriever.py`**：实现 `HybridRetriever`，强制将 `user` 的 `readers` 权限过滤作为第一步；中文分词同时发射二元组（bigram）和单字（unigram）以兼顾精确短语与召回；采用绝对饱和函数 `bm25 / (bm25 + 5.0)` 防止低重合垃圾命中被归一化放大。
-- **`src/citation.py`**：实现 `sanitize_untrusted_text` 与 `CitationGrounder`，在拼接证据前屏蔽常见 Prompt 注入指令，对低于 `min_confidence` 的结果强制拒答，并在最后对答案正文做反向引用核验（剥离 `[doc_id#chunk]` 标签后核对词项支撑）。
-- **`src/assistant.py` & `verify.py`**：串联全流程、提供无残留的 `replace()` 原子快照切换、记录单次请求的 `TraceRecord`（耗时、过滤文档数、最高分、注入拦截标记等），并由 `verify.py` 自动产出平台标准的 `verification-report.json`。
+## 3. 架构设计取舍矩阵（Why This Design）
 
-## 3. 与 Stage 1 课程模块的对应关系
+| 架构决策维度 | 本项目方案（Production-Grade） | 常见朴素方案（Naive Alternative） | 核心取舍与收益 |
+| :--- | :--- | :--- | :--- |
+| **权限过滤时机** | **ACL-First 前置白名单过滤**（打分前先筛 `allowed_indices`） | 先全局 Top-K 召回再后置过滤或靠 Prompt 隐藏 | 根治机密文档挤占 Top-K 导致的召回塌陷与侧信道泄露 |
+| **召回信号组合** | **饱和 BM25 + 中英双发射词法覆盖 + 标题加权** | 纯稠密 Embedding 向量检索或纯单字切词 | 零外部依赖精准命中单号（`SH-RETURN-09`）与中文短语，毫秒级可复现 |
+| **BM25 归一化** | **绝对饱和函数** `bm25 / (bm25 + 5.0)` | 组内最大值归一化 `bm25 / max_bm25` | 防止无关提问中单字偶发命中被拉满至 `1.0` 击穿拒答阈值 |
+| **知识库热更新** | **Copy-on-Write 原子快照 `replace()`** | 原地 `append/del` 增量修改内存索引 | 任意文档校验失败不伤旧快照，删除文档后零幽灵残留 |
+| **防幻觉门禁** | **生成校验解耦 + 去标签词项核验 + Fail-Closed** | 仅在 Prompt 嘱咐“请严格引用原文” | 剥离标签防英文词伪重叠；外接任意 LLM 时仍硬拦截伪造引用 |
 
-本实战项目将 Stage 1 全部四个理论与微实验模块收敛为同一套可运行工程：
+## 4. 三步通关路线图（从读懂到交付简历）
 
-- **M1 LLM 原理与提示工程** → 对应 Chapter 4 的不可信文本边界与 Prompt 注入中和，理解为何安全边界必须用代码而不是提示词兜底。
-- **M2 文档处理与分块策略** → 对应 Chapter 1–2 的不可变语料建模与段落/句界滑动窗口分块。
-- **M3 向量检索与混合排序** → 对应 Chapter 3 的中英文分词、BM25 饱和打分、标题加权与去重策略。
-- **M4 RAG 接地与离线评测** → 对应 Chapter 4–6 的引用防幻觉核验、低置信度拒答、链路追踪与自动化回归门禁。
+1. **第一步：吃透契约与跑通参考基线（1.5 小时）**：通读 `overview.md` 与 Chapter 1，对比 `reference/src/models.py` 与 `corpus.json`，跑通参考测试确立基线。
+2. **第二步：逐章改造 `starter/` 并过定向单测（5–8 小时）**：按 Chapter 2 → 5 依次补全 `chunker.py`、`retriever.py`、`citation.py`、`assistant.py` 中的 `# TODO(chapter-N)`，每章用 `pytest -k` 即时验收。
+3. **第三步：自动验收与沉淀面试叙事（1.5–2.5 小时）**：在 Chapter 6 运行 `verify.py` 产出 `score=100.0` 的 `verification-report.json`，整理分块调参、ACL 实测与 RRF/LLM 扩展思路写入 README，沉淀为硬核简历项目。
 
-## 4. 本地运行与自动化验收指南
+## 5. 本地克隆、运行与自动化验收指南
 
-推荐先阅读 `reference/` 对照设计，再切换到 `starter/` 逐章完成所有 `# TODO(chapter-N)` 任务。运行测试与生成平台验收报告的命令如下：
+支持从 **GitHub 公开仓库** 或 **Bootcamp Git Gateway** 拉取：
 
 ```bash
-# 1. 运行完整单元测试（共 13 个核心工程用例）
+# 方式 A：GitHub 公开仓库
+git clone https://github.com/moyuan-teach/teach-evidence-rag.git && cd teach-evidence-rag
+
+# 方式 B：Bootcamp Git Gateway（学员高速通道）
+git clone https://cs.playoffer.cn/git/evidence-rag.git && cd evidence-rag
+```
+
+在项目或 Monorepo 根目录运行全量测试与自动验收：
+
+```bash
+# 1. 运行全部 13 项核心单元测试
 python3 -m pytest content/projects/evidence-rag/tests/test_evidence_rag.py -v
 
-# 2. 运行自动验收脚本，生成平台标准 auto_check_report
+# 2. 生成平台标准 Schema 2.0 verification-report.json
 python3 content/projects/evidence-rag/reference/verify.py
 ```
 
-执行完成后，将在当前目录产出 `verification-report.json`，包含 `project_slug`、`passed`、`score`、`total_tests`、`passed_tests`、`rubric_results` 等结构化字段，可直接上传至平台「实践提交」页面参与自动化与导师联合审阅。
+验收通过（`passed=true, score=100.0`）后即可提交仓库与 `verification-report.json` 至平台工作台。
